@@ -8,6 +8,7 @@
 #define ALIGN_UP(n)      (((n) + 7u) & ~(size_t)7u)
 #define BLOCK_FREE_BIT   ((size_t)1)
 #define BLOCK_SIZE_OF(h) ((h) & ~BLOCK_FREE_BIT)
+#define MIN_PAYLOAD      sizeof(void *)   /* a free block must hold a FreeNode */
 
 /*
  * Slab data layout: a sequence of blocks, each a size_t header word
@@ -22,15 +23,25 @@ typedef struct Slab {
     unsigned char data[];
 } Slab;
 
-static Slab  *slab_list   = NULL;  /* newest first */
-static size_t bytes_used  = 0;     /* live payload bytes */
-static int    initialized = 0;
+/* Freed blocks are chained through their payload. */
+typedef struct FreeNode {
+    struct FreeNode *next;
+} FreeNode;
+
+static Slab     *slab_list   = NULL;  /* newest first */
+static FreeNode *free_list   = NULL;
+static size_t    bytes_used  = 0;     /* live payload bytes */
+static int       initialized = 0;
 
 void (*cl_heap_gc_hook)(void) = NULL;
 
 static void heap_panic(const char *msg) {
     fprintf(stderr, "cl: fatal heap error: %s\n", msg);
     abort();
+}
+
+static size_t *block_header(void *payload) {
+    return (size_t *)payload - 1;
 }
 
 static Slab *slab_new(size_t capacity) {
@@ -49,25 +60,52 @@ void cl_heap_init(void) {
     initialized = 1;
 }
 
+/* First-fit search of the free list, splitting oversized blocks. */
+static void *alloc_from_free_list(size_t size) {
+    FreeNode **prevp = &free_list;
+    for (FreeNode *n = free_list; n; prevp = &n->next, n = n->next) {
+        size_t *hdr = block_header(n);
+        size_t  have = BLOCK_SIZE_OF(*hdr);
+        if (have < size) continue;
+        *prevp = n->next;
+        if (have - size >= sizeof(size_t) + MIN_PAYLOAD) {
+            *hdr = size;
+            size_t *rest_hdr = (size_t *)(void *)((unsigned char *)n + size);
+            *rest_hdr = (have - size - sizeof(size_t)) | BLOCK_FREE_BIT;
+            FreeNode *rest = (FreeNode *)(rest_hdr + 1);
+            rest->next = free_list;
+            free_list = rest;
+        } else {
+            *hdr = have;  /* take the whole block, clearing the free bit */
+        }
+        return n;
+    }
+    return NULL;
+}
+
 void *cl_alloc(size_t bytes) {
     if (!initialized) cl_heap_init();
     if (cl_heap_gc_hook) cl_heap_gc_hook();
 
-    size_t size = ALIGN_UP(bytes ? bytes : 8);
-    size_t block = sizeof(size_t) + size;
+    size_t size = ALIGN_UP(bytes < MIN_PAYLOAD ? MIN_PAYLOAD : bytes);
+    void *payload = alloc_from_free_list(size);
 
-    Slab *s = slab_list;
-    if (s->bump + block > s->capacity) {
-        size_t cap = block > SLAB_SIZE ? block : SLAB_SIZE;
-        s = slab_new(cap);
+    if (!payload) {
+        size_t block = sizeof(size_t) + size;
+        Slab *s = slab_list;
+        if (s->bump + block > s->capacity) {
+            size_t cap = block > SLAB_SIZE ? block : SLAB_SIZE;
+            s = slab_new(cap);
+        }
+        size_t *hdr = (size_t *)(void *)(s->data + s->bump);
+        s->bump += block;
+        *hdr = size;
+        payload = hdr + 1;
     }
 
-    size_t *hdr = (size_t *)(void *)(s->data + s->bump);
-    s->bump += block;
-    *hdr = size;
-    void *payload = hdr + 1;
-    memset(payload, 0, size);
-    bytes_used += size;
+    size_t granted = BLOCK_SIZE_OF(*block_header(payload));
+    memset(payload, 0, granted);
+    bytes_used += granted;
     return payload;
 }
 
@@ -83,4 +121,39 @@ LispObject cl_alloc_typed(CLType tag, size_t total_bytes) {
 
 size_t cl_heap_bytes_used(void) {
     return bytes_used;
+}
+
+size_t cl_heap_free_obj(void *payload) {
+    size_t *hdr = block_header(payload);
+    if (*hdr & BLOCK_FREE_BIT)
+        heap_panic("cl_heap_free_obj: double free");
+    size_t size = BLOCK_SIZE_OF(*hdr);
+    *hdr |= BLOCK_FREE_BIT;
+    FreeNode *n = payload;
+    n->next = free_list;
+    free_list = n;
+    bytes_used -= size;
+    return size;
+}
+
+void cl_heap_iter_init(CLHeapIter *it) {
+    it->slab = slab_list;
+    it->offset = 0;
+}
+
+void *cl_heap_iter_next(CLHeapIter *it) {
+    Slab *s = it->slab;
+    while (s) {
+        if (it->offset >= s->bump) {
+            s = s->next;
+            it->slab = s;
+            it->offset = 0;
+            continue;
+        }
+        size_t *hdr = (size_t *)(void *)(s->data + it->offset);
+        it->offset += sizeof(size_t) + BLOCK_SIZE_OF(*hdr);
+        if (*hdr & BLOCK_FREE_BIT) continue;
+        return hdr + 1;
+    }
+    return NULL;
 }

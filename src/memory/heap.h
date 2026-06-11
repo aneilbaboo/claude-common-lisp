@@ -32,4 +32,22 @@ size_t cl_heap_bytes_used(void);
  */
 extern void (*cl_heap_gc_hook)(void);
 
+/* ── GC sweep support ──────────────────────────────────────────────── */
+
+/*
+ * Linear heap walk over all live (non-freed) blocks. The iterator is
+ * advanced past a block before that block is returned, so the caller
+ * may free the returned object during the walk.
+ */
+typedef struct {
+    void  *slab;    /* opaque; current Slab being walked */
+    size_t offset;  /* offset of the next block header   */
+} CLHeapIter;
+
+void  cl_heap_iter_init(CLHeapIter *it);
+void *cl_heap_iter_next(CLHeapIter *it);   /* next payload, or NULL at end */
+
+/* Return a block to the free list. Returns the payload bytes reclaimed. */
+size_t cl_heap_free_obj(void *payload);
+
 #endif /* CL_HEAP_H */
